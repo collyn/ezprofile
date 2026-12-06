@@ -18,10 +18,18 @@ jobs:
         include:
           - os: windows-latest
             platform: win
+            args: ''
           - os: macos-latest
             platform: mac
+            rust_target: aarch64-apple-darwin
+            args: '--target aarch64-apple-darwin'
+          - os: macos-latest
+            platform: mac
+            rust_target: x86_64-apple-darwin
+            args: '--target x86_64-apple-darwin'
           - os: ubuntu-22.04
             platform: linux
+            args: ''
 
     runs-on: ${{ matrix.os }}
 
@@ -37,6 +45,8 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: Install Linux dependencies
         if: matrix.platform == 'linux'
@@ -63,3 +73,4 @@ jobs:
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
+          args: ${{ matrix.args }}
