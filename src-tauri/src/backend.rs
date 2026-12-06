@@ -310,8 +310,7 @@ pub fn run() {
             group_delete, settings_get_chrome_path, settings_set_chrome_path,
             settings_select_chrome_path, settings_get_profiles_dir, settings_set_profiles_dir,
             settings_select_profiles_dir, settings_get_check_update_on_startup,
-            settings_set_check_update_on_startup, settings_get_include_prerelease_updates,
-            settings_set_include_prerelease_updates, window_minimize, window_maximize,
+            settings_set_check_update_on_startup, window_minimize, window_maximize,
             window_close, profile_backup, profile_restore, browser_get_available,
             browser_get_installed, browser_download, browser_delete, browser_add_custom,
             browser_get_default, browser_set_default, app_get_version, app_get_platform,
@@ -425,19 +424,58 @@ fn add_column_if_missing(db: &Connection, table: &str, col: &str, ddl: &str) -> 
     Ok(())
 }
 
-pub fn get_setting(db: &Connection, key: &str) -> ApiResult<Option<String>> {
+fn db_get_setting(db: &Connection, key: &str) -> ApiResult<Option<String>> {
     db.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())
 }
 
-pub fn set_setting(db: &Connection, key: &str, value: &str) -> ApiResult<()> {
+fn db_set_setting(db: &Connection, key: &str, value: &str) -> ApiResult<()> {
     db.execute(
         "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![key, value],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn db_delete_setting(db: &Connection, key: &str) -> ApiResult<()> {
+    db.execute("DELETE FROM settings WHERE key = ?", [key]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Read a setting. Credentials (see `secrets`) live in the OS credential store;
+/// a value still found in the settings table is moved there on first read, and
+/// the table remains the fallback when no store is available.
+pub fn get_setting(db: &Connection, key: &str) -> ApiResult<Option<String>> {
+    if crate::secrets::is_secret(key) {
+        match crate::secrets::get(key) {
+            crate::secrets::Lookup::Found(v) => return Ok(Some(v)),
+            crate::secrets::Lookup::Missing => {
+                let legacy = db_get_setting(db, key)?;
+                if let Some(v) = legacy.as_deref().filter(|v| !v.is_empty()) {
+                    if crate::secrets::set(key, v) {
+                        db_delete_setting(db, key)?;
+                    }
+                }
+                return Ok(legacy);
+            }
+            crate::secrets::Lookup::Unavailable => {}
+        }
+    }
+    db_get_setting(db, key)
+}
+
+pub fn set_setting(db: &Connection, key: &str, value: &str) -> ApiResult<()> {
+    if crate::secrets::is_secret(key) {
+        if value.is_empty() {
+            // Clearing: make sure no copy survives in either place.
+            crate::secrets::delete(key);
+        } else if crate::secrets::set(key, value) {
+            return db_delete_setting(db, key);
+        }
+    }
+    db_set_setting(db, key, value)
 }
 
 fn row_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
@@ -952,10 +990,10 @@ fn write_startup_preferences(profile: &Profile) -> ApiResult<()> {
 }
 
 #[tauri::command]
-async fn proxy_check(proxy_type: String, host: String, port: i64, _user: Option<String>, _pass: Option<String>) -> ApiResult<ProxyCheckResult> {
+async fn proxy_check(proxy_type: String, host: String, port: i64, user: Option<String>, pass: Option<String>) -> ApiResult<ProxyCheckResult> {
     let started = Instant::now();
-    let proxy_url = format!("{proxy_type}://{host}:{port}");
-    let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| e.to_string())?;
+    let proxy = reqwest::Proxy::all(proxy_url(&proxy_type, &host, port, user.as_deref(), pass.as_deref()))
+        .map_err(|e| e.to_string())?;
     let client = reqwest::Client::builder().proxy(proxy).timeout(std::time::Duration::from_secs(12)).build().map_err(|e| e.to_string())?;
     match client.get("https://api.ipify.org?format=json").send().await {
         Ok(res) => {
@@ -980,27 +1018,18 @@ fn proxy_get_all(app: AppHandle, state: State<AppState>) -> ApiResult<Vec<ProxyD
     if !missing.is_empty() {
         let db_path = state.db_path.clone();
         let app2 = app.clone();
-        std::thread::spawn(move || {
-            let db = Connection::open(&db_path).ok();
+        tauri::async_runtime::spawn(async move {
+            let mut updated = false;
             for (id, host) in missing {
-                let output = std::process::Command::new("curl")
-                    .args(["-s", "--connect-timeout", "5", "--max-time", "8",
-                        &format!("http://ip-api.com/json/{}?fields=countryCode,country", host)])
-                    .output().ok();
-                if let (Some(ref db), Some(out)) = (&db, output) {
-                    if out.status.success() {
-                        if let Ok(result) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&out.stdout)) {
-                            let cc = result["countryCode"].as_str().map(String::from);
-                            let cn = result["country"].as_str().map(String::from);
-                            if cc.is_some() || cn.is_some() {
-                                db.execute("UPDATE proxies SET country_code=?1, country_name=?2 WHERE id=?3",
-                                    rusqlite::params![cc, cn, id]).ok();
-                            }
-                        }
-                    }
+                let Some((cc, cn)) = lookup_country(&host).await else { continue };
+                if let Ok(db) = Connection::open(&db_path) {
+                    updated |= db.execute("UPDATE proxies SET country_code=?1, country_name=?2 WHERE id=?3",
+                        rusqlite::params![cc, cn, id]).is_ok();
                 }
             }
-            app2.emit("proxy:updated", ()).ok();
+            // Only announce real changes: the UI reloads the list on this event,
+            // so an unconditional emit would loop forever on an unresolvable host.
+            if updated { app2.emit("proxy:updated", ()).ok(); }
         });
     }
 
@@ -1034,13 +1063,32 @@ fn proxy_delete(state: State<AppState>, id: String) -> ApiResult<()> {
     Ok(())
 }
 
+/// Proxy URL for reqwest. Credentials go in the userinfo part, which works for
+/// both HTTP and SOCKS proxies.
+fn proxy_url(proxy_type: &str, host: &str, port: i64, user: Option<&str>, pass: Option<&str>) -> String {
+    match user.filter(|u| !u.is_empty()) {
+        Some(u) => format!("{proxy_type}://{}:{}@{host}:{port}",
+            urlencoding::encode(u), urlencoding::encode(pass.unwrap_or(""))),
+        None => format!("{proxy_type}://{host}:{port}"),
+    }
+}
+
+/// Country of a proxy host as `(code, name)`. The host is resolved locally and
+/// only the IP is sent, over HTTPS, to the lookup service.
+async fn lookup_country(host: &str) -> Option<(String, String)> {
+    let ip = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip,
+        Err(_) => tokio::net::lookup_host((host, 0)).await.ok()?.next()?.ip(),
+    };
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build().ok()?;
+    let v: Value = client.get(format!("https://ipwho.is/{ip}")).send().await.ok()?.json().await.ok()?;
+    if v.get("success").and_then(Value::as_bool) != Some(true) { return None; }
+    Some((v["country_code"].as_str()?.to_string(), v["country"].as_str().unwrap_or("").to_string()))
+}
+
 #[tauri::command]
 async fn proxy_lookup_country(ip: String) -> ApiResult<Option<Value>> {
-    let url = format!("http://ip-api.com/json/{ip}?fields=status,country,countryCode");
-    let v: Value = reqwest::get(url).await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
-    if v.get("status").and_then(Value::as_str) == Some("success") {
-        Ok(Some(json!({ "countryCode": v["countryCode"], "countryName": v["country"] })))
-    } else { Ok(None) }
+    Ok(lookup_country(&ip).await.map(|(code, name)| json!({ "countryCode": code, "countryName": name })))
 }
 
 #[tauri::command]
@@ -1281,7 +1329,6 @@ async fn settings_select_profiles_dir(app: AppHandle) -> ApiResult<Option<String
 }
 
 setting_bool_cmd!(settings_get_check_update_on_startup, settings_set_check_update_on_startup, "check_update_on_startup", true);
-setting_bool_cmd!(settings_get_include_prerelease_updates, settings_set_include_prerelease_updates, "include_prerelease_updates", false);
 
 #[tauri::command]
 fn window_minimize(window: WebviewWindow) -> ApiResult<()> { window.minimize().map_err(|e| e.to_string()) }
@@ -1360,18 +1407,35 @@ fn find_cloak_binary(extract_dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-async fn fetch_cloak_versions() -> ApiResult<Vec<ChromeVersionInfo>> {
-    // Use curl to avoid reqwest TLS issues (same pattern as OAuth token exchange)
-    let output = std::process::Command::new("curl")
-        .args(["-s", "--connect-timeout", "10", "--max-time", "15",
-            "-H", "User-Agent: EzProfile/1.0",
-            CLOAKBROWSER_API])
-        .output()
-        .map_err(|e| format!("curl failed: {}", e))?;
+/// GET a URL as text. Uses the built-in HTTP client; `curl` is only a fallback
+/// for machines where that client cannot complete the TLS handshake.
+async fn http_get_text(url: &str) -> ApiResult<String> {
+    let builtin = async {
+        let client = reqwest::Client::builder()
+            .user_agent("EzProfile/1.0")
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()?;
+        client.get(url).send().await?.error_for_status()?.text().await
+    };
+    let err = match builtin.await {
+        Ok(body) => return Ok(body),
+        Err(e) => e.to_string(),
+    };
+    eprintln!("[Http] built-in client failed for {url}: {err}; trying curl");
+    let output = tokio::process::Command::new("curl")
+        .args(["-s", "-f", "--connect-timeout", "10", "--max-time", "15",
+            "-H", "User-Agent: EzProfile/1.0", url])
+        .output().await
+        .map_err(|_| format!("Request failed: {err}"))?;
     if !output.status.success() {
-        return Err(format!("curl returned error: {}", String::from_utf8_lossy(&output.stderr)));
+        return Err(format!("Request failed: {err}"));
     }
-    let body = String::from_utf8_lossy(&output.stdout);
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+async fn fetch_cloak_versions() -> ApiResult<Vec<ChromeVersionInfo>> {
+    let body = http_get_text(CLOAKBROWSER_API).await?;
     let releases: Vec<Value> = serde_json::from_str(&body).map_err(|e| format!("JSON parse error: {}", e))?;
     let platform_key = get_cloak_browser_platform_key();
     let mut results = Vec::new();
@@ -1408,22 +1472,15 @@ async fn browser_get_available(state: State<'_, AppState>) -> ApiResult<Vec<Chro
         v.installed = installed_set.contains(&v.version);
     }
 
-    // Fetch Chrome versions (use curl to avoid reqwest TLS issues)
+    // Fetch Chrome versions
     let chrome_url = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
     eprintln!("[BrowserVersions] Fetching Chrome versions...");
-    let data = match std::process::Command::new("curl")
-        .args(["-s", "--connect-timeout", "10", "--max-time", "15", chrome_url])
-        .output()
-    {
-        Ok(o) if o.status.success() => {
-            let body = String::from_utf8_lossy(&o.stdout);
-            match serde_json::from_str::<Value>(&body) {
-                Ok(v) => v,
-                Err(e) => { eprintln!("[BrowserVersions] Chrome JSON parse error: {}", e); return Ok(out); }
-            }
-        }
-        Ok(o) => { eprintln!("[BrowserVersions] curl failed: {}", String::from_utf8_lossy(&o.stderr)); return Ok(out); }
-        Err(e) => { eprintln!("[BrowserVersions] curl error: {}", e); return Ok(out); }
+    let data = match http_get_text(chrome_url).await {
+        Ok(body) => match serde_json::from_str::<Value>(&body) {
+            Ok(v) => v,
+            Err(e) => { eprintln!("[BrowserVersions] Chrome JSON parse error: {}", e); return Ok(out); }
+        },
+        Err(e) => { eprintln!("[BrowserVersions] {}", e); return Ok(out); }
     };
 
     for channel in ["Stable", "Beta", "Dev", "Canary"] {
@@ -1438,12 +1495,8 @@ async fn browser_get_available(state: State<'_, AppState>) -> ApiResult<Vec<Chro
     // Fetch milestone versions (matching Electron's CHROME_VERSIONS_API)
     let milestones_url = "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone-with-downloads.json";
     eprintln!("[BrowserVersions] Fetching milestones...");
-    if let Ok(milestone_out) = std::process::Command::new("curl")
-        .args(["-s", "--connect-timeout", "10", "--max-time", "15", milestones_url])
-        .output()
-    {
-        if milestone_out.status.success() {
-            let body = String::from_utf8_lossy(&milestone_out.stdout);
+    if let Ok(body) = http_get_text(milestones_url).await {
+        {
             if let Ok(milestone_data) = serde_json::from_str::<Value>(&body) {
                 let platform = chrome_platform();
                 if let Some(milestones) = milestone_data["milestones"].as_object() {
@@ -1490,12 +1543,7 @@ async fn browser_download(app: AppHandle, state: State<'_, AppState>, version: S
     let (download_url, archive_ext) = if is_cloak {
         let chromium_version = version.trim_start_matches("CloakBrowser ");
         let platform_key = get_cloak_browser_platform_key();
-        let gh_output = std::process::Command::new("curl")
-            .args(["-s", "--connect-timeout", "10", "--max-time", "15",
-                "-H", "User-Agent: EzProfile/1.0",
-                CLOAKBROWSER_API])
-            .output().map_err(|e| e.to_string())?;
-        let releases: Vec<Value> = serde_json::from_str(&String::from_utf8_lossy(&gh_output.stdout))
+        let releases: Vec<Value> = serde_json::from_str(&http_get_text(CLOAKBROWSER_API).await?)
             .map_err(|e| format!("JSON parse: {}", e))?;
         let mut url = None;
         for release in &releases {
@@ -1515,12 +1563,8 @@ async fn browser_download(app: AppHandle, state: State<'_, AppState>, version: S
         (dl, ext)
     } else {
         let platform = chrome_platform();
-        // Use curl for Chrome versions JSON (avoid reqwest TLS issues)
         let json_url = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
-        let curl_out = std::process::Command::new("curl")
-            .args(["-s", "--connect-timeout", "10", "--max-time", "15", json_url])
-            .output().map_err(|e| e.to_string())?;
-        let body = String::from_utf8_lossy(&curl_out.stdout);
+        let body = http_get_text(json_url).await?;
         let data: Value = serde_json::from_str(&body).map_err(|e| format!("JSON parse: {}", e))?;
         let url = data["channels"][&channel]["downloads"]["chrome"].as_array()
             .and_then(|entries| entries.iter().find(|e| e["platform"].as_str() == Some(platform)))
@@ -2377,26 +2421,7 @@ async fn settings_export_backup(app: AppHandle, state: State<'_, AppState>, pass
         Some(fp) => {
             let path = fp.into_path().map_err(|e| e.to_string())?;
             let db = conn(&state)?;
-            let mut backup = json!({
-                "version": env!("CARGO_PKG_VERSION"),
-                "exported_at": Utc::now().to_rfc3339(),
-                "settings": {},
-                "groups": [],
-                "proxies": [],
-                "extensions": [],
-            });
-            // Export settings table
-            let mut stmt = db.prepare("SELECT key, value FROM settings").map_err(|e| e.to_string())?;
-            let settings: Vec<Value> = stmt.query_map([], |r| Ok(json!({ "key": r.get::<_, String>(0)?, "value": r.get::<_, String>(1)? })))
-                .map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
-            backup["settings"] = json!(settings);
-            // Encrypt with password if provided
-            let payload = serde_json::to_string(&backup).map_err(|e| e.to_string())?;
-            let final_data = if let Some(pwd) = password {
-                backend_encrypt(&payload, &sha2_digest(&pwd))?
-            } else {
-                payload.into_bytes()
-            };
+            let final_data = build_settings_backup(&db, password.as_deref())?;
             fs::write(&path, final_data).map_err(|e| e.to_string())?;
             Ok(json!({ "success": true, "filePath": path.to_string_lossy() }))
         }
@@ -2416,77 +2441,14 @@ async fn settings_import_backup(app: AppHandle, state: State<'_, AppState>, pass
             let path = fp.into_path().map_err(|e| e.to_string())?;
             let raw = fs::read(&path).map_err(|e| e.to_string())?;
 
-            // Try to parse as JSON first
-            let json_val: Value = serde_json::from_slice(&raw).map_err(|_| "Not a valid JSON backup file".to_string())?;
+            let settings_array = parse_settings_backup(&raw, password.as_deref())?;
 
-            // Detect format: Electron (.enc) or Tauri (.ezprofile)
-            let settings_array: Vec<Value> = if json_val.get("salt").and_then(|s| s.as_str()).is_some()
-                && json_val.get("iv").is_some()
-                && json_val.get("tag").is_some()
-                && json_val.get("ciphertext").is_some()
-            {
-                // === Electron format: { salt, iv, tag, ciphertext } ===
-                let pwd = password.ok_or("Password is required for Electron-format backups")?;
-                let salt = hex::decode(json_val["salt"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-                let iv = hex::decode(json_val["iv"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-                let tag = hex::decode(json_val["tag"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-                let ciphertext = hex::decode(json_val["ciphertext"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-
-                // Derive key using PBKDF2-HMAC-SHA256 (matching Electron's encryptionSvc)
-                let mut key = [0u8; 32];
-                pbkdf2::<Hmac<Sha256>>(pwd.as_bytes(), &salt, 100_000, &mut key)
-                    .map_err(|e| format!("Key derivation failed: {:?}", e))?;
-
-                // AES-256-GCM decrypt
-                let aes_key = Key::<Aes256Gcm>::from_slice(&key);
-                let cipher = Aes256Gcm::new(aes_key);
-                let nonce = Nonce::from_slice(&iv);
-                let mut combined = ciphertext.clone();
-                combined.extend_from_slice(&tag);
-                let plaintext = cipher.decrypt(nonce, combined.as_ref())
-                    .map_err(|e| format!("Decryption failed: {:?} (wrong password?)", e))?;
-
-                let settings_json: Value = serde_json::from_slice(&plaintext)
-                    .map_err(|e| format!("Invalid settings JSON: {}", e))?;
-
-                // Extract settings as key-value array + proxies
-                let mut result: Vec<Value> = Vec::new();
-                if let Some(obj) = settings_json.as_object() {
-                    for (key, val) in obj {
-                        if key == "__proxies__" {
-                            // Proxies handled separately below
-                        } else if val.is_string() {
-                            result.push(json!({ "key": key, "value": val.as_str().unwrap_or("") }));
-                        }
-                    }
-                }
-                result
-            } else {
-                // === Tauri format: { version, settings, groups, proxies, extensions } ===
-                // Check if encrypted (binary content wrapped in JSON)
-                if let Some(settings) = json_val["settings"].as_array() {
-                    settings.clone()
-                } else if let Some(pwd) = password {
-                    // Try decrypting raw bytes with password
-                    let decrypted = backend_decrypt(&raw, &sha2_digest(&pwd))?;
-                    let backup: Value = serde_json::from_slice(&decrypted)
-                        .map_err(|e| format!("Invalid backup: {}", e))?;
-                    backup["settings"].as_array().cloned().unwrap_or_default()
-                } else {
-                    return Err("Password required for encrypted backup".into());
-                }
-            };
-
-            // Restore settings into DB
+            // Restore settings (credentials are routed to the credential store)
             let db = conn(&state)?;
             let mut count = 0u32;
             for s in &settings_array {
                 if let (Some(key), Some(value)) = (s["key"].as_str(), s["value"].as_str()) {
-                    db.execute(
-                        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        params![key, value],
-                    ).ok();
-                    count += 1;
+                    if set_setting(&db, key, value).is_ok() { count += 1; }
                 }
             }
 
@@ -2494,6 +2456,122 @@ async fn settings_import_backup(app: AppHandle, state: State<'_, AppState>, pass
         }
         None => Ok(json!({ "success": false, "canceled": true })),
     }
+}
+
+// ─── Settings backup file ─────────────────────────────────────────────────────
+
+const SETTINGS_BACKUP_FORMAT: &str = "ezprofile-settings";
+const SETTINGS_BACKUP_KDF_ITERATIONS: u32 = 600_000;
+
+fn derive_backup_key(password: &str, salt: &[u8], iterations: u32) -> ApiResult<[u8; 32]> {
+    let mut key = [0u8; 32];
+    pbkdf2::<Hmac<Sha256>>(password.as_bytes(), salt, iterations, &mut key)
+        .map_err(|e| format!("Key derivation failed: {:?}", e))?;
+    Ok(key)
+}
+
+/// Serialize every setting, credentials included, into a backup file.
+///
+/// With a password the file is a JSON envelope: the payload is AES-256-GCM
+/// encrypted under a key derived with salted PBKDF2. Without one it is the
+/// plain payload.
+fn build_settings_backup(db: &Connection, password: Option<&str>) -> ApiResult<Vec<u8>> {
+    let mut stmt = db.prepare("SELECT key, value FROM settings").map_err(|e| e.to_string())?;
+    let mut settings: Vec<Value> = stmt
+        .query_map([], |r| Ok(json!({ "key": r.get::<_, String>(0)?, "value": r.get::<_, String>(1)? })))
+        .map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    // Credentials normally live outside the table; add the ones not already listed.
+    for key in crate::secrets::secret_keys() {
+        if settings.iter().any(|s| s["key"].as_str() == Some(key)) { continue; }
+        if let Some(value) = get_setting(db, key)?.filter(|v| !v.is_empty()) {
+            settings.push(json!({ "key": key, "value": value }));
+        }
+    }
+    let payload = serde_json::to_vec(&json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "exported_at": Utc::now().to_rfc3339(),
+        "settings": settings,
+        "groups": [],
+        "proxies": [],
+        "extensions": [],
+    })).map_err(|e| e.to_string())?;
+
+    let Some(password) = password.filter(|p| !p.is_empty()) else { return Ok(payload) };
+
+    let salt: [u8; 16] = rand::random();
+    let nonce: [u8; 12] = rand::random();
+    let key = derive_backup_key(password, &salt, SETTINGS_BACKUP_KDF_ITERATIONS)?;
+    let ciphertext = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key))
+        .encrypt(Nonce::from_slice(&nonce), payload.as_ref())
+        .map_err(|e| format!("Encrypt failed: {:?}", e))?;
+    serde_json::to_vec(&json!({
+        "format": SETTINGS_BACKUP_FORMAT,
+        "v": 2,
+        "kdf": "pbkdf2-hmac-sha256",
+        "iterations": SETTINGS_BACKUP_KDF_ITERATIONS,
+        "salt": hex::encode(salt),
+        "nonce": hex::encode(nonce),
+        "ciphertext": hex::encode(ciphertext),
+    })).map_err(|e| e.to_string())
+}
+
+/// Read a settings backup in any format this app or the Electron app wrote and
+/// return its `[{key, value}]` list.
+fn parse_settings_backup(raw: &[u8], password: Option<&str>) -> ApiResult<Vec<Value>> {
+    let password = password.filter(|p| !p.is_empty());
+    let settings_of = |backup: &Value| backup["settings"].as_array().cloned()
+        .ok_or_else(|| "Backup file has no settings".to_string());
+
+    let Ok(json_val) = serde_json::from_slice::<Value>(raw) else {
+        // v1.1.9–1.1.10 wrote the encrypted payload as raw bytes (nonce + ciphertext),
+        // keyed by an unsalted SHA-256 of the password.
+        let pwd = password.ok_or("Password required for encrypted backup")?;
+        let decrypted = backend_decrypt(raw, &sha2_digest(pwd))
+            .map_err(|_| "Decryption failed (wrong password or not a backup file)".to_string())?;
+        let backup: Value = serde_json::from_slice(&decrypted).map_err(|e| format!("Invalid backup: {}", e))?;
+        return settings_of(&backup);
+    };
+
+    if json_val["format"].as_str() == Some(SETTINGS_BACKUP_FORMAT) {
+        let pwd = password.ok_or("Password required for encrypted backup")?;
+        let field = |name: &str| hex::decode(json_val[name].as_str().unwrap_or(""))
+            .map_err(|_| format!("Corrupt backup file ({name})"));
+        let (salt, nonce, ciphertext) = (field("salt")?, field("nonce")?, field("ciphertext")?);
+        if nonce.len() != 12 { return Err("Corrupt backup file (nonce)".into()); }
+        // Bound the work factor so a crafted file cannot stall the app.
+        let iterations = json_val["iterations"].as_u64().filter(|n| (1..=10_000_000).contains(n))
+            .ok_or("Corrupt backup file (iterations)")? as u32;
+        let key = derive_backup_key(pwd, &salt, iterations)?;
+        let plaintext = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key))
+            .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
+            .map_err(|_| "Decryption failed (wrong password?)".to_string())?;
+        let backup: Value = serde_json::from_slice(&plaintext).map_err(|e| format!("Invalid backup: {}", e))?;
+        return settings_of(&backup);
+    }
+
+    if json_val["salt"].is_string() && json_val["iv"].is_string()
+        && json_val["tag"].is_string() && json_val["ciphertext"].is_string()
+    {
+        // Electron format: { salt, iv, tag, ciphertext }, PBKDF2-HMAC-SHA256 100k.
+        let pwd = password.ok_or("Password is required for Electron-format backups")?;
+        let field = |name: &str| hex::decode(json_val[name].as_str().unwrap_or("")).map_err(|e| e.to_string());
+        let (salt, iv, tag, mut combined) = (field("salt")?, field("iv")?, field("tag")?, field("ciphertext")?);
+        if iv.len() != 12 { return Err("Corrupt backup file (iv)".into()); }
+        let key = derive_backup_key(pwd, &salt, 100_000)?;
+        combined.extend_from_slice(&tag);
+        let plaintext = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key))
+            .decrypt(Nonce::from_slice(&iv), combined.as_ref())
+            .map_err(|_| "Decryption failed (wrong password?)".to_string())?;
+        let settings_json: Value = serde_json::from_slice(&plaintext)
+            .map_err(|e| format!("Invalid settings JSON: {}", e))?;
+        // A flat { key: value } object; "__proxies__" is not a setting.
+        return Ok(settings_json.as_object().map(|obj| obj.iter()
+            .filter(|(k, v)| k.as_str() != "__proxies__" && v.is_string())
+            .map(|(k, v)| json!({ "key": k, "value": v.as_str().unwrap_or("") }))
+            .collect()).unwrap_or_default());
+    }
+
+    settings_of(&json_val)
 }
 
 /// Ids are used as directory names under the profiles dir, and those
@@ -3003,6 +3081,7 @@ fn extract_zip_entries<R: Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>
     Ok(())
 }
 
+#[cfg(test)]
 pub fn backend_encrypt(data: &str, key_hex: &str) -> ApiResult<Vec<u8>> {
     let key_bytes = hex::decode(key_hex).map_err(|e| e.to_string())?;
     let key = Key::<Aes256Gcm>::from_slice(&key_bytes);

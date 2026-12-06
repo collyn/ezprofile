@@ -191,10 +191,6 @@ fn settings_roundtrip() {
     settings_set_check_update_on_startup(t.state(), false).unwrap();
     assert!(!settings_get_check_update_on_startup(t.state()).unwrap());
 
-    assert!(!settings_get_include_prerelease_updates(t.state()).unwrap(), "defaults to off");
-    settings_set_include_prerelease_updates(t.state(), true).unwrap();
-    assert!(settings_get_include_prerelease_updates(t.state()).unwrap());
-
     settings_set_chrome_path(t.state(), "/opt/chrome/chrome".into()).unwrap();
     assert_eq!(settings_get_chrome_path(t.state()).unwrap(), "/opt/chrome/chrome");
 
@@ -406,4 +402,98 @@ fn open_external_only_accepts_web_links() {
 #[test]
 fn platform_is_reported() {
     assert_eq!(app_get_platform().unwrap(), std::env::consts::OS);
+}
+
+// ─── Settings backup ─────────────────────────────────────────────────────────
+
+fn setting_in(list: &[Value], key: &str) -> Option<String> {
+    list.iter().find(|s| s["key"] == json!(key)).and_then(|s| s["value"].as_str().map(String::from))
+}
+
+#[test]
+fn settings_backup_roundtrip_encrypted_and_plain() {
+    let t = TestApp::new();
+    let db = conn(&t.state()).unwrap();
+    set_setting(&db, "chrome_path", "/opt/chrome").unwrap();
+    set_setting(&db, "gdrive_client_secret", "top-secret").unwrap();
+
+    let enc = build_settings_backup(&db, Some("pw")).unwrap();
+    assert!(!String::from_utf8_lossy(&enc).contains("top-secret"), "secrets must be encrypted");
+    let envelope: Value = serde_json::from_slice(&enc).unwrap();
+    assert_eq!(envelope["format"], json!("ezprofile-settings"));
+    assert_eq!(envelope["iterations"], json!(600_000));
+
+    let list = parse_settings_backup(&enc, Some("pw")).unwrap();
+    assert_eq!(setting_in(&list, "chrome_path").as_deref(), Some("/opt/chrome"));
+    assert_eq!(setting_in(&list, "gdrive_client_secret").as_deref(), Some("top-secret"));
+
+    assert!(parse_settings_backup(&enc, Some("wrong")).is_err());
+    assert!(parse_settings_backup(&enc, None).is_err());
+    assert!(parse_settings_backup(&enc, Some("")).is_err());
+
+    // Two exports of the same data must not share salt/nonce.
+    let again: Value = serde_json::from_slice(&build_settings_backup(&db, Some("pw")).unwrap()).unwrap();
+    assert_ne!(again["salt"], envelope["salt"]);
+    assert_ne!(again["nonce"], envelope["nonce"]);
+
+    let plain = build_settings_backup(&db, None).unwrap();
+    let list = parse_settings_backup(&plain, None).unwrap();
+    assert_eq!(setting_in(&list, "chrome_path").as_deref(), Some("/opt/chrome"));
+}
+
+#[test]
+fn settings_backup_reads_older_formats() {
+    // 1.1.9–1.1.10: raw nonce+ciphertext keyed by SHA-256(password).
+    let payload = json!({ "version": "1.1.10", "settings": [{ "key": "k", "value": "v" }] }).to_string();
+    let legacy = backend_encrypt(&payload, &sha2_digest("pw")).unwrap();
+    let list = parse_settings_backup(&legacy, Some("pw")).unwrap();
+    assert_eq!(setting_in(&list, "k").as_deref(), Some("v"));
+    assert!(parse_settings_backup(&legacy, Some("nope")).is_err());
+    assert!(parse_settings_backup(&legacy, None).is_err());
+
+    // Electron: { salt, iv, tag, ciphertext } around a flat object.
+    let (salt, iv) = ([7u8; 32], [9u8; 12]);
+    let key = derive_backup_key("pw", &salt, 100_000).unwrap();
+    let flat = json!({ "chrome_path": "/e/chrome", "__proxies__": "[]", "n": 1 }).to_string();
+    let ct = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key))
+        .encrypt(Nonce::from_slice(&iv), flat.as_bytes()).unwrap();
+    let (body, tag) = ct.split_at(ct.len() - 16);
+    let electron = json!({ "salt": hex::encode(salt), "iv": hex::encode(iv),
+        "tag": hex::encode(tag), "ciphertext": hex::encode(body) }).to_string();
+    let list = parse_settings_backup(electron.as_bytes(), Some("pw")).unwrap();
+    assert_eq!(setting_in(&list, "chrome_path").as_deref(), Some("/e/chrome"));
+    assert!(setting_in(&list, "__proxies__").is_none());
+    assert!(parse_settings_backup(electron.as_bytes(), Some("bad")).is_err());
+
+    // Garbage and hostile envelopes fail cleanly.
+    assert!(parse_settings_backup(b"not a backup", Some("pw")).is_err());
+    assert!(parse_settings_backup(b"{}", None).is_err());
+    let hostile = json!({ "format": "ezprofile-settings", "iterations": 4_000_000_000u64,
+        "salt": "00", "nonce": "000000000000000000000000", "ciphertext": "00" }).to_string();
+    assert!(parse_settings_backup(hostile.as_bytes(), Some("pw")).is_err());
+}
+
+// ─── Proxy helpers ───────────────────────────────────────────────────────────
+
+#[test]
+fn proxy_url_carries_encoded_credentials() {
+    assert_eq!(proxy_url("http", "1.2.3.4", 8080, None, None), "http://1.2.3.4:8080");
+    assert_eq!(proxy_url("http", "1.2.3.4", 8080, Some(""), Some("x")), "http://1.2.3.4:8080");
+    assert_eq!(proxy_url("socks5", "h", 1080, Some("us er"), Some("p@ss:/")),
+        "socks5://us%20er:p%40ss%3A%2F@h:1080");
+    for url in [proxy_url("socks5", "h", 1080, Some("u"), Some("p")), proxy_url("http", "h", 1, Some("u"), None)] {
+        assert!(reqwest::Proxy::all(&url).is_ok(), "{url} must be accepted by the HTTP client");
+    }
+}
+
+#[test]
+fn credentials_fall_back_to_the_settings_table_without_a_store() {
+    let t = TestApp::new();
+    let db = conn(&t.state()).unwrap();
+    assert!(crate::secrets::is_secret("gdrive_refresh_token"));
+    assert!(!crate::secrets::is_secret("chrome_path"));
+    set_setting(&db, "gdrive_refresh_token", "tok").unwrap();
+    assert_eq!(get_setting(&db, "gdrive_refresh_token").unwrap().as_deref(), Some("tok"));
+    set_setting(&db, "gdrive_refresh_token", "").unwrap();
+    assert_eq!(get_setting(&db, "gdrive_refresh_token").unwrap().as_deref(), Some(""));
 }
