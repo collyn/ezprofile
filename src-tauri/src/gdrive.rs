@@ -36,6 +36,10 @@ pub async fn oauth_start(
         .map_err(|e| format!("Failed to bind listener: {}", e))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
+    // Random `state` ties the redirect to this request, so another local page
+    // or process cannot feed its own authorization code into the listener.
+    let state = hex::encode(rand::random::<[u8; 16]>());
+
     let auth_url = format!(
         "https://accounts.google.com/o/oauth2/v2/auth?\
          client_id={}&\
@@ -43,9 +47,11 @@ pub async fn oauth_start(
          response_type=code&\
          scope=https://www.googleapis.com/auth/drive.file&\
          access_type=offline&\
-         prompt=consent",
+         prompt=consent&\
+         state={}",
         urlencoding::encode(client_id),
-        port
+        port,
+        state
     );
 
     // Open browser
@@ -54,7 +60,7 @@ pub async fn oauth_start(
 
     // Run blocking TCP accept on a dedicated thread to not block tokio
     let auth_code = tokio::task::spawn_blocking(move || {
-        accept_auth_callback(&listener)
+        accept_auth_callback(&listener, &state)
     }).await.map_err(|e| format!("OAuth callback thread panicked: {}", e))??;
     eprintln!("[OAuth] Got auth code, exchanging for tokens...");
 
@@ -62,18 +68,30 @@ pub async fn oauth_start(
     let redirect_uri = format!("http://localhost:{}", port);
     eprintln!("[OAuth] Token exchange: code_len={} redirect_uri={}", auth_code.len(), redirect_uri);
 
-    let output = std::process::Command::new("curl")
+    // The form body carries the client secret and auth code, so it is piped to
+    // curl on stdin (`-d @-`) instead of argv, where any local user could read
+    // it from the process list.
+    let form = format!("grant_type=authorization_code&code={}&client_id={}&client_secret={}&redirect_uri={}",
+        urlencoding::encode(&auth_code),
+        urlencoding::encode(client_id),
+        urlencoding::encode(client_secret),
+        urlencoding::encode(&redirect_uri),
+    );
+    let mut child = std::process::Command::new("curl")
         .args(["-s", "-X", "POST", "https://oauth2.googleapis.com/token",
-            "-d", &format!("grant_type=authorization_code&code={}&client_id={}&client_secret={}&redirect_uri={}",
-                urlencoding::encode(&auth_code),
-                urlencoding::encode(client_id),
-                urlencoding::encode(client_secret),
-                urlencoding::encode(&redirect_uri),
-            ),
+            "-d", "@-",
             "--connect-timeout", "15",
             "--max-time", "20",
         ])
-        .output()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to run curl: {}", e))?;
+    child.stdin.take().ok_or("Failed to open curl stdin")?
+        .write_all(form.as_bytes())
+        .map_err(|e| format!("Failed to send token request: {}", e))?;
+    let output = child.wait_with_output()
         .map_err(|e| format!("Failed to run curl: {}", e))?;
 
     if !output.status.success() {
@@ -81,10 +99,9 @@ pub async fn oauth_start(
     }
 
     let body = String::from_utf8_lossy(&output.stdout);
-    eprintln!("[OAuth] Token response: {}", &body[..body.len().min(200)]);
-
+    // Never log or surface the body: it contains the access/refresh tokens.
     let resp: Value = serde_json::from_str(&body)
-        .map_err(|e| format!("Failed to parse token response: {} — body: {}", e, &body[..body.len().min(500)]))?;
+        .map_err(|e| format!("Failed to parse token response: {}", e))?;
 
     if resp.get("error").is_some() {
         return Err(format!("Token exchange error: {}", resp["error_description"].as_str().unwrap_or("unknown")));
@@ -119,7 +136,7 @@ pub async fn perform_google_auth(
     Ok((token, result))
 }
 
-fn accept_auth_callback(listener: &TcpListener) -> ApiResult<String> {
+fn accept_auth_callback(listener: &TcpListener, expected_state: &str) -> ApiResult<String> {
     eprintln!("[OAuth] Waiting for HTTP connection...");
     let (mut stream, addr) = listener
         .accept()
@@ -147,21 +164,25 @@ fn accept_auth_callback(listener: &TcpListener) -> ApiResult<String> {
     let query_start = uri.find('?').ok_or_else(|| "No query string in redirect. Did you deny access?".to_string())?;
     let query = &uri[query_start + 1..];
 
+    let (mut code, mut state) = (None, None);
     for pair in query.split('&') {
         let mut parts = pair.splitn(2, '=');
         let key = parts.next().unwrap_or("");
         let val = parts.next().unwrap_or("");
-        if key == "code" {
-            let decoded = urlencoding::decode(val)
-                .map_err(|e| format!("Failed to decode auth code: {}", e))?;
-            return Ok(decoded.into_owned());
-        }
-        if key == "error" {
-            return Err(format!("Authorization denied: {}", val));
+        match key {
+            "code" => code = Some(urlencoding::decode(val)
+                .map_err(|e| format!("Failed to decode auth code: {}", e))?
+                .into_owned()),
+            "state" => state = Some(val.to_string()),
+            "error" => return Err(format!("Authorization denied: {}", val)),
+            _ => {}
         }
     }
 
-    Err("Authorization code not found in redirect".into())
+    if state.as_deref() != Some(expected_state) {
+        return Err("OAuth state mismatch — the redirect did not come from this sign-in attempt".into());
+    }
+    code.ok_or_else(|| "Authorization code not found in redirect".to_string())
 }
 
 // ─── Token Refresh ─────────────────────────────────────────────────────────────
@@ -361,4 +382,44 @@ pub async fn drive_delete(access_token: &str, file_id: &str) -> ApiResult<()> {
         return Err(format!("Drive delete error ({}): {}", status, body));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpStream;
+
+    fn callback(request_target: &str, expected_state: &str) -> ApiResult<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target = request_target.to_string();
+        let client = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(s, "GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", target).unwrap();
+            let mut sink = String::new();
+            let _ = std::io::Read::read_to_string(&mut s, &mut sink);
+        });
+        let res = accept_auth_callback(&listener, expected_state);
+        client.join().unwrap();
+        res
+    }
+
+    #[test]
+    fn accepts_code_with_matching_state() {
+        assert_eq!(callback("/?state=abc123&code=4%2F0Axyz", "abc123").unwrap(), "4/0Axyz");
+        assert_eq!(callback("/?code=zzz&state=abc123", "abc123").unwrap(), "zzz");
+    }
+
+    #[test]
+    fn rejects_missing_or_wrong_state() {
+        assert!(callback("/?code=attacker-code", "abc123").is_err());
+        assert!(callback("/?code=attacker-code&state=other", "abc123").is_err());
+    }
+
+    #[test]
+    fn reports_denial_and_missing_code() {
+        assert!(callback("/?error=access_denied&state=abc123", "abc123").unwrap_err().contains("denied"));
+        assert!(callback("/?state=abc123", "abc123").is_err());
+        assert!(callback("/", "abc123").is_err());
+    }
 }

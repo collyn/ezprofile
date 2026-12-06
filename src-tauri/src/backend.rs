@@ -25,7 +25,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 use walkdir::WalkDir;
-use zip::{write::FileOptions, ZipWriter};
+use zip::{write::SimpleFileOptions, ZipWriter};
 
 pub type ApiResult<T> = Result<T, String>;
 
@@ -224,7 +224,6 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let app_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -316,7 +315,7 @@ pub fn run() {
             window_close, profile_backup, profile_restore, browser_get_available,
             browser_get_installed, browser_download, browser_delete, browser_add_custom,
             browser_get_default, browser_set_default, app_get_version, app_get_platform,
-            app_open_external, app_quit,
+            app_open_external, app_quit, app_restart,
             sync_get_settings, sync_save_google_client_id, sync_save_google_client_secret,
             sync_set_provider, sync_save_s3_config, sync_test_s3, sync_start_google_auth,
             sync_get_google_auth_status, sync_revoke_google, sync_set_passphrase,
@@ -488,6 +487,7 @@ fn profile_get_all(state: State<AppState>) -> ApiResult<Vec<Profile>> {
 fn profile_create(state: State<AppState>, data: CreateProfileInput) -> ApiResult<Profile> {
     let db = conn(&state)?;
     let id = data.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    if !is_safe_id(&id) { return Err("Invalid profile id".into()); }
     let user_data_dir = state.profiles_dir.join(&id);
     fs::create_dir_all(&user_data_dir).map_err(|e| e.to_string())?;
     let mut fingerprint_flags = data.fingerprint_flags;
@@ -1193,7 +1193,10 @@ async fn profile_import(app: AppHandle, state: State<'_, AppState>) -> ApiResult
             let profiles: Vec<Value> = serde_json::from_str(&content).map_err(|e| e.to_string())?;
             let mut imported = 0u32;
             for p in profiles {
-                let id = p["id"].as_str().map(String::from).unwrap_or_else(|| Uuid::new_v4().to_string());
+                // Ids come from an untrusted file and become directory names:
+                // anything that is not a plain token gets a fresh UUID instead.
+                let id = p["id"].as_str().filter(|i| is_safe_id(i)).map(String::from)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
                 let user_data_dir = state.profiles_dir.join(&id);
                 fs::create_dir_all(&user_data_dir).ok();
                 let res = db.execute(
@@ -1292,8 +1295,17 @@ fn window_close(window: WebviewWindow) -> ApiResult<()> { window.close().map_err
 #[tauri::command]
 fn app_quit(app: AppHandle) -> ApiResult<()> { app.exit(0); Ok(()) }
 
+/// Relaunch the app so a freshly installed update takes effect.
+#[tauri::command]
+fn app_restart(app: AppHandle) { app.restart() }
+
 #[tauri::command]
 async fn app_open_external(url: String) -> ApiResult<()> {
+    // Only hand web/mail links to the OS; never file paths or custom schemes.
+    let lower = url.trim().to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
+        return Err("Only http(s) and mailto links can be opened".into());
+    }
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 #[tauri::command]
@@ -1555,17 +1567,7 @@ async fn browser_download(app: AppHandle, state: State<'_, AppState>, version: S
         // Extract .zip
         let zip_file = fs::File::open(&archive_path).map_err(|e| e.to_string())?;
         let mut archive = zip::ZipArchive::new(zip_file).map_err(|e| e.to_string())?;
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            let out_path = version_dir.join(entry.name());
-            if entry.name().ends_with('/') {
-                fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
-            } else {
-                if let Some(parent) = out_path.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-                let mut out = fs::File::create(&out_path).map_err(|e| e.to_string())?;
-                std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
-            }
-        }
+        extract_zip_entries(&mut archive, &version_dir)?;
     }
     let _ = fs::remove_file(&archive_path);
 
@@ -1922,18 +1924,22 @@ fn sync_get_settings(state: State<AppState>) -> ApiResult<Value> {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .map(|mut cfg| {
             cfg["hasSecret"] = json!(cfg.get("secretAccessKey").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false));
+            // The UI only needs to know a secret exists; never send it back.
+            if let Some(obj) = cfg.as_object_mut() { obj.remove("secretAccessKey"); }
             cfg
         });
+    // Cleared values are stored as "", so "is set" means "non-empty".
+    let is_set = |key: &str| -> ApiResult<bool> { Ok(get_setting(&db, key)?.is_some_and(|v| !v.is_empty())) };
     Ok(json!({
         "provider": get_setting(&db, "sync_provider")?,
         "autoSyncOnClose": get_setting(&db, "sync_auto_sync_on_close")?.as_deref() == Some("true"),
         "syncMaxBackups": get_setting(&db, "sync_max_backups")?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(5),
         "passphraseHint": get_setting(&db, "sync_passphrase_hint")?.unwrap_or_default(),
-        "hasPassphrase": get_setting(&db, "sync_encrypted_key")?.is_some(),
+        "hasPassphrase": is_set("sync_encrypted_key")?,
         "gdrive": {
-            "connected": get_setting(&db, "gdrive_refresh_token")?.is_some(),
+            "connected": is_set("gdrive_refresh_token")?,
             "clientId": get_setting(&db, "gdrive_client_id")?,
-            "hasSecret": get_setting(&db, "gdrive_client_secret")?.is_some(),
+            "hasSecret": is_set("gdrive_client_secret")?,
             "email": "",
         },
         "s3": s3_config,
@@ -1946,7 +1952,22 @@ fn sync_save_google_client_id(state: State<AppState>, client_id: String) -> ApiR
 #[tauri::command]
 fn sync_save_google_client_secret(state: State<AppState>, secret: String) -> ApiResult<Value> { set_setting(&conn(&state)?, "gdrive_client_secret", &secret)?; Ok(json!({ "success": true })) }
 #[tauri::command]
-fn sync_save_s3_config(state: State<AppState>, config: Value) -> ApiResult<Value> { set_setting(&conn(&state)?, "s3_config", &config.to_string())?; Ok(json!({ "success": true })) }
+fn sync_save_s3_config(state: State<AppState>, mut config: Value) -> ApiResult<Value> {
+    let db = conn(&state)?;
+    // The secret is never sent to the UI, so the form submits it blank unless
+    // the user retyped it; a blank secret means "keep the stored one".
+    let blank = config.get("secretAccessKey").and_then(Value::as_str).unwrap_or("").is_empty();
+    if blank {
+        let stored = get_setting(&db, "s3_config")?
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|c| c.get("secretAccessKey").and_then(Value::as_str).map(String::from));
+        if let (Some(secret), Some(obj)) = (stored, config.as_object_mut()) {
+            obj.insert("secretAccessKey".into(), json!(secret));
+        }
+    }
+    set_setting(&db, "s3_config", &config.to_string())?;
+    Ok(json!({ "success": true }))
+}
 #[tauri::command]
 async fn sync_test_s3(state: State<'_, AppState>) -> ApiResult<Value> {
     let db = conn(&state)?;
@@ -1971,7 +1992,11 @@ async fn sync_start_google_auth(app: AppHandle, state: State<'_, AppState>) -> A
     Ok(result)
 }
 #[tauri::command]
-fn sync_get_google_auth_status(state: State<AppState>) -> ApiResult<Value> { let db = conn(&state)?; Ok(json!({ "connected": get_setting(&db, "gdrive_refresh_token")?.is_some(), "clientId": get_setting(&db, "gdrive_client_id")?, "hasSecret": get_setting(&db, "gdrive_client_secret")?.is_some() })) }
+fn sync_get_google_auth_status(state: State<AppState>) -> ApiResult<Value> {
+    let db = conn(&state)?;
+    let is_set = |key: &str| -> ApiResult<bool> { Ok(get_setting(&db, key)?.is_some_and(|v| !v.is_empty())) };
+    Ok(json!({ "connected": is_set("gdrive_refresh_token")?, "clientId": get_setting(&db, "gdrive_client_id")?, "hasSecret": is_set("gdrive_client_secret")? }))
+}
 #[tauri::command]
 fn sync_revoke_google(state: State<AppState>) -> ApiResult<Value> { set_setting(&conn(&state)?, "gdrive_refresh_token", "")?; Ok(json!({ "success": true })) }
 #[tauri::command]
@@ -2088,6 +2113,9 @@ async fn sync_upload_profile(app: AppHandle, state: State<'_, AppState>, profile
 #[tauri::command]
 async fn sync_download_profile(app: AppHandle, state: State<'_, AppState>, profile_id: String, remote_file_ref: String, override_passphrase: Option<String>) -> ApiResult<Value> {
     eprintln!("[Sync] Download: profile={} ref={}", profile_id, remote_file_ref);
+    // profile_id is parsed from remote file names and is used to build the
+    // directory that gets wiped and re-extracted below.
+    if !is_safe_id(&profile_id) { return Err("Invalid profile id in backup reference".into()); }
     // Extract all DB data before any .await
     let (provider, s3_config, gdrive_creds) = {
         let db = conn(&state)?;
@@ -2466,6 +2494,14 @@ async fn settings_import_backup(app: AppHandle, state: State<'_, AppState>, pass
         }
         None => Ok(json!({ "success": false, "canceled": true })),
     }
+}
+
+/// Ids are used as directory names under the profiles dir, and those
+/// directories are later deleted recursively. Restricting ids to a plain token
+/// keeps `..`, separators and absolute paths from pointing outside it.
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 pub fn sha2_digest(value: &str) -> String {
@@ -2910,7 +2946,7 @@ fn copy_dir_filtered(src: &Path, dst: &Path, ignore: &[&str]) -> ApiResult<()> {
 fn zip_dir(src: &Path, dst: &Path) -> ApiResult<()> {
     let file = fs::File::create(dst).map_err(|e| e.to_string())?;
     let mut zip = ZipWriter::new(file);
-    let opts = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     // EXACT MATCH: Electron's IGNORE_FOLDERS + IGNORE_FILES from backup-manager.ts
     let ignore = [
         "Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage",
@@ -2933,10 +2969,21 @@ fn unzip_dir(src: &Path, dst: &Path) -> ApiResult<()> {
     let file = fs::File::open(src).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    extract_zip_entries(&mut archive, dst)
+}
+
+/// Extract every entry of `archive` below `dst`.
+///
+/// Archives come from untrusted places (downloads, cloud backups, user-picked
+/// files), so entry names are never joined blindly: `enclosed_name()` rejects
+/// absolute paths and `..` components that would escape `dst` (zip-slip).
+fn extract_zip_entries<R: Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>, dst: &Path) -> ApiResult<()> {
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let out_path = dst.join(entry.name());
-        if entry.name().ends_with('/') {
+        let rel = entry.enclosed_name()
+            .ok_or_else(|| format!("Archive contains an unsafe path (entry #{i}); refusing to extract"))?;
+        let out_path = dst.join(rel);
+        if entry.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
         } else {
             if let Some(parent) = out_path.parent() {
@@ -2944,6 +2991,13 @@ fn unzip_dir(src: &Path, dst: &Path) -> ApiResult<()> {
             }
             let mut out = fs::File::create(&out_path).map_err(|e| e.to_string())?;
             std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            // Keep rwx bits (browser helpers must stay executable) but never
+            // setuid/setgid/sticky from an archive.
+            #[cfg(unix)]
+            if let Some(mode) = entry.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777)).ok();
+            }
         }
     }
     Ok(())
@@ -3033,3 +3087,7 @@ async fn cdp_send(
     Err("CDP WebSocket closed before response".into())
 }
 
+
+#[cfg(test)]
+#[path = "backend_tests.rs"]
+mod tests;
