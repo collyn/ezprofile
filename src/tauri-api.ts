@@ -161,7 +161,8 @@ export const tauriAPI: AppAPI = {
     }
   },
   quitAndInstallUpdate: async () => {
-    await invoke('app_quit');
+    // The update is already installed by downloadAndInstall(); relaunch into it.
+    await invoke('app_restart');
   },
   onUpdaterChecking: (cb: () => void) => { updaterListeners.checking.push(cb); },
   onUpdateAvailable: (cb: (info: { version: string; releaseDate: string }) => void) => { updaterListeners.available.push(cb); },
