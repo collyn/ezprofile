@@ -86,8 +86,6 @@ export const tauriAPI: AppAPI = {
   settingsImportBackup: (password) => invoke('settings_import_backup', { password }),
   getCheckUpdateOnStartup: () => invoke('settings_get_check_update_on_startup'),
   setCheckUpdateOnStartup: (enabled) => invoke('settings_set_check_update_on_startup', { enabled }),
-  getIncludePrereleaseUpdates: () => invoke('settings_get_include_prerelease_updates'),
-  setIncludePrereleaseUpdates: (enabled) => invoke('settings_set_include_prerelease_updates', { enabled }),
 
   getAvailableBrowserVersions: () => invoke('browser_get_available'),
   getInstalledBrowserVersions: () => invoke('browser_get_installed'),
