@@ -1,6 +1,6 @@
 [package]
 name = "ezprofile"
-version = "1.1.11"
+version = "1.1.12"
 description = "Multi Chrome Profile Manager"
 authors = ["EzProfile Team"]
 edition = "2021"

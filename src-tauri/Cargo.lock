@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "ezprofile"
-version = "1.1.11"
+version = "1.1.12"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
