@@ -54,6 +54,7 @@ Thumbs.db
 
 # GitNexus
 .gitnexus
+.claude/skills/gitnexus/
 
 # Updater signing keys must never be committed
 src-tauri/updater-key*
