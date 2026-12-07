@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "EzProfile",
-  "version": "1.1.10",
+  "version": "1.1.11",
   "identifier": "com.ezprofile.app",
   "build": {
     "beforeDevCommand": "npm run dev:vite",
@@ -23,12 +23,19 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'",
+      "devCsp": "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: ipc: http://ipc.localhost ws://localhost:* http://localhost:*"
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "dmg", "deb", "rpm"],
+    "createUpdaterArtifacts": true,
+    "targets": [
+      "nsis",
+      "dmg",
+      "deb",
+      "rpm"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -60,13 +67,10 @@
   },
   "plugins": {
     "updater": {
-      "active": true,
       "endpoints": [
         "https://github.com/collyn/ezprofile/releases/latest/download/latest.json"
       ],
-      "dialog": false,
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU4NTg1NzY0MTQ5NDYzNzEKUldSeFk1UVVaRmRZV0UvRGc4eGkxalRQRjBkN2NxZ2NyTC9HL1BUZGpBTWRwY2FvajZacXVCREkK"
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEwODQ1NUVFMTIzOEM4QUYKUldTdnlEZ1M3bFdFRVBicnRZU0t3b21yb3FRSmthUVpsZEFSdjFEY1h0SUd5WXFNK2NxaUN5UUQK"
     }
   }
 }
-

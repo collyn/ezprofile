@@ -3,6 +3,7 @@
 mod backend;
 mod gdrive;
 mod s3;
+mod secrets;
 
 fn main() {
     backend::run();

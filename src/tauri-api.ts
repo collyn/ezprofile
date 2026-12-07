@@ -86,8 +86,6 @@ export const tauriAPI: AppAPI = {
   settingsImportBackup: (password) => invoke('settings_import_backup', { password }),
   getCheckUpdateOnStartup: () => invoke('settings_get_check_update_on_startup'),
   setCheckUpdateOnStartup: (enabled) => invoke('settings_set_check_update_on_startup', { enabled }),
-  getIncludePrereleaseUpdates: () => invoke('settings_get_include_prerelease_updates'),
-  setIncludePrereleaseUpdates: (enabled) => invoke('settings_set_include_prerelease_updates', { enabled }),
 
   getAvailableBrowserVersions: () => invoke('browser_get_available'),
   getInstalledBrowserVersions: () => invoke('browser_get_installed'),
@@ -161,7 +159,8 @@ export const tauriAPI: AppAPI = {
     }
   },
   quitAndInstallUpdate: async () => {
-    await invoke('app_quit');
+    // The update is already installed by downloadAndInstall(); relaunch into it.
+    await invoke('app_restart');
   },
   onUpdaterChecking: (cb: () => void) => { updaterListeners.checking.push(cb); },
   onUpdateAvailable: (cb: (info: { version: string; releaseDate: string }) => void) => { updaterListeners.available.push(cb); },

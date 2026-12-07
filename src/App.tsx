@@ -70,6 +70,14 @@ function App() {
     });
   }, [loadProfiles, loadGroups, addToast, t]);
 
+  // Check for updates once per launch when the user has left that setting on.
+  // A hit surfaces through the onUpdateAvailable toast registered above.
+  useEffect(() => {
+    api.getCheckUpdateOnStartup()
+      .then((enabled) => { if (enabled) void api.checkForUpdates(); })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     const handleFocus = () => {
       setIsWindowActive(true);

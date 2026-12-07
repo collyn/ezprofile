@@ -159,8 +159,6 @@ export const mockAPI: AppAPI = {
   settingsImportBackup: async (_password: string) => ({ success: true }),
   getCheckUpdateOnStartup: async () => true,
   setCheckUpdateOnStartup: async () => {},
-  getIncludePrereleaseUpdates: async () => false,
-  setIncludePrereleaseUpdates: async () => {},
 
   getAvailableBrowserVersions: async () => [],
   getInstalledBrowserVersions: async () => [],
